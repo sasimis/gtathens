@@ -20,6 +20,7 @@ import useGameStore, { Phase } from '../store/useGameStore'
 import { NPC_HP } from '../lib/weapons'
 import { getRoadPathfinder, sampleRoute, polylineLength } from '../lib/RoadPathfinder'
 import { coverageOf, planCoverageRoutes, rerouteLoop } from '../lib/trafficRoutes'
+import { angleDelta, crossingSpeed, makeRoadSurfaceTest, obstacleSpeed, planTrafficSpawns, projectTrafficProgress, sampleLane, wrapProgress } from '../lib/trafficControl.js'
 import { navPath, navRandomPointAround } from '../lib/navmesh'
 import { navRuntime } from './CityNavMesh'
 import { spawnDrop } from './Pickups'
@@ -34,7 +35,6 @@ import {
   addAiDamage,
   getCarBody,
   isAiCarOccupied,
-  isOnAsphalt,
   setAiCarOccupied,
   setAiLive,
 } from './Car'
@@ -60,6 +60,7 @@ export const AI_ROUTES = []
 // Live pathfinder for AiCar per-lap re-routing (set by buildAiRoutes; stays
 // null only when routing itself failed and the legacy walker took over).
 let aiPathfinder = null
+let aiOnRoad = () => true
 for (let i = 0; i < PED_COUNT; i += 1) {
   NPC_RECORDS.push({ i, kind: 'ped', hp: NPC_HP, dead: false, deadAt: 0, killer: null, rb: null })
 }
@@ -119,7 +120,7 @@ export const npcsQA = {
     for (let i = 0; i < AI_CAR_STATE.length; i += 1) {
       const l = crash.aiLive[i]
       if (!l || !Number.isFinite(l.x)) continue
-      out.push({ i, x: l.x, z: l.z, speed: Number.isFinite(l.speed) ? l.speed : 0 })
+      out.push({ i, x: l.x, z: l.z, speed: Number.isFinite(l.speed) ? l.speed : 0, lap: l.lap || 0, routeLen: l.routeLen || 0 })
     }
     return out
   },
@@ -141,7 +142,7 @@ export const npcsQA = {
 if (typeof window !== 'undefined') window.__gtathensNpcs = npcsQA
 
 const PED_SPEED = 1.5
-const AI_CRUISE = 10
+const AI_CRUISE = 9
 const GROUP_GROUND = 0x0001
 const GROUP_PLAYER = 0x0002
 const GROUP_CAR = 0x0004
@@ -313,7 +314,7 @@ const buildAiRoutesLegacy = (data, spawn, count) => {
     // is a real drive, not a teleport or a reverse).
     const first = pts[0]
     const last = pts[pts.length - 1]
-    if (Math.hypot(last[0] - first[0], last[1] - first[1]) > 1) pts.push([first[0], first[1]])
+    if (last[0] !== first[0] || last[1] !== first[1]) pts.push(...pts.slice(0, -1).reverse())
     routes.push(pts)
   }
   return routes
@@ -358,216 +359,8 @@ const findNearestOnRoute = (route, x, z) => {
   }
 }
 
-/**
- * Gets a look-ahead target point on the route for smoother steering.
- * Instead of targeting the current position, we look ahead to anticipate turns.
- * The target is pushed into the RIGHT-HAND LANE (traffic keeps right of the
- * centerline the way the OSM ways are drawn).
- */
-const LANE_OFFSET = 1.1
-
-const getLookAheadTarget = (route, progress, lookAheadDist, totalLen) => {
-  const span = totalLen > 0 ? totalLen : polylineLength(route)
-  // Closed loops wrap: progress + look-ahead past the seam continues at s=0.
-  // The old Math.min() clamped at the seam, so the target froze at the last
-  // point for ~10 m and the car swerved on every lap reset.
-  let targetS = progress + lookAheadDist
-  if (span > 1e-6) {
-    targetS %= span
-    if (targetS < 0) targetS += span
-  } else {
-    targetS = Math.min(targetS, span)
-  }
-  const dist = span > 1e-6 ? lookAheadDist : Math.min(lookAheadDist, span - progress)
-  const out = { x: 0, z: 0, yaw: 0, done: false }
-  sampleRoute(route, targetS, out)
-  // Right of travel = (cos yaw, -sin yaw).
-  out.x += Math.cos(out.yaw) * LANE_OFFSET
-  out.z -= Math.sin(out.yaw) * LANE_OFFSET
-  return {
-    x: out.x,
-    z: out.z,
-    yaw: out.yaw,
-    dist,
-  }
-}
-
-/**
- * PROJECT the car's actual XZ onto the route near a guessed arc-length
- * (`sGuess`, searched within ±PROJ_WINDOW metres). Returns the corrected arc
- * length. This replaces dead-reckoned progress (`progress += speed*dt`), which
- * desyncs from reality after any bump or avoidance push — then the look-ahead
- * target pointed somewhere else entirely and cars wandered off the road.
- */
-const PROJ_WINDOW = 14
-const PROJ_STEP = 2
-const projectOnRoute = (route, x, z, sGuess, totalLenHint = 0) => {
-  if (!route || route.length < 2) return sGuess
-  let bestS = sGuess
-  let bestD = Infinity
-  let acc = 0
-  const lo = sGuess - PROJ_WINDOW
-  const hi = sGuess + PROJ_WINDOW
-  // Closed-loop wrap: a car just past the seam (sGuess ~ totalLen) projects
-  // near s=0 and vice versa. Without this the window misses and the
-  // look-ahead target jumps to the stale guess — the "lap-reset swerve".
-  const totalLen = totalLenHint > 0 ? totalLenHint : polylineLength(route)
-  for (let i = 0; i < route.length - 1; i += 1) {
-    const ax = route[i][0]
-    const az = route[i][1]
-    const dx = route[i + 1][0] - ax
-    const dz = route[i + 1][1] - az
-    const segLen = Math.hypot(dx, dz)
-    if (segLen < 1e-6) continue
-    // Seam-aware overlap: test the segment at its raw span AND at ±totalLen
-    // aliases; the first alias overlapping [lo, hi] is the one we sample.
-    // (A car just past the loop seam has sGuess ~ totalLen while the same
-    // asphalt lives near s=0 — a raw-span test misses it entirely.)
-    let sLo = -1
-    let sHi = -1
-    let shift = 0
-    const shifts = totalLen > 1e-6 ? [0, totalLen, -totalLen] : [0]
-    for (let sh = 0; sh < shifts.length && sLo < 0; sh += 1) {
-      const a = acc + shifts[sh]
-      const b = acc + segLen + shifts[sh]
-      const oLo = Math.max(a, lo)
-      const oHi = Math.min(b, hi)
-      if (oLo < oHi) { sLo = oLo - shifts[sh]; sHi = oHi - shifts[sh]; shift = shifts[sh] }
-    }
-    if (sLo < sHi) {
-      const steps = Math.max(1, Math.ceil((sHi - sLo) / PROJ_STEP))
-      for (let k = 0; k <= steps; k += 1) {
-        const s = sLo + (sHi - sLo) * (k / steps)
-        const f = (s - acc) / segLen
-        const px = ax + dx * f
-        const pz = az + dz * f
-        const d = (px - x) * (px - x) + (pz - z) * (pz - z)
-        if (d < bestD) { bestD = d; bestS = s + shift }
-      }
-    }
-    acc += segLen
-  }
-  if (bestD >= Infinity) return sGuess
-  // Normalise back into [0, totalLen) so the wrap check below fires exactly once.
-  if (totalLen > 1e-6) {
-    let n = bestS % totalLen
-    if (n < 0) n += totalLen
-    return n
-  }
-  return bestS
-}
-
-/**
- * Computes avoidance steering to avoid collision with other cars.
- */
-const computeAvoidSteer = (x, z, yaw, speed, others, index, route) => {
-  let avoidX = 0
-  let avoidZ = 0
-  let imminentCollision = false
-
-  for (let k = 0; k < others.length; k += 1) {
-    if (k === index) continue
-    const o = others[k]
-    if (!o || !Number.isFinite(o.x) || !Number.isFinite(o.z)) continue
-
-    const odx = o.x - x
-    const odz = o.z - z
-    const od = Math.hypot(odx, odz)
-
-    // Check if other car is in front
-    const cosY = Math.cos(-yaw)
-    const sinY = Math.sin(-yaw)
-    const localX = odx * cosY - odz * sinY
-    const localZ = odx * sinY + odz * cosY
-
-    // Car in front and too close
-    if (localZ < AI_AVOID_DIST && localZ > -4 && Math.abs(localX) < 4) {
-      const urgency = Math.max(0, 1 - od / AI_AVOID_DIST)
-      const side = localX > 0 ? -1 : 1
-
-      // Check if we can steer that way
-      const testAngle = side * 0.5
-      const testX = x + Math.sin(yaw + testAngle) * 6
-      const testZ = z + Math.cos(yaw + testAngle) * 6
-
-      let canSteer = true
-      for (let j = 0; j < others.length; j += 1) {
-        if (j === index || j === k) continue
-        const oo = others[j]
-        if (!oo || !Number.isFinite(oo.x)) continue
-        if (Math.hypot(testX - oo.x, testZ - oo.z) < AI_AVOID_DIST * 0.6) {
-          canSteer = false
-          break
-        }
-      }
-
-      if (canSteer) {
-        avoidX += side * urgency * 0.35
-        avoidZ += urgency * 0.15
-        imminentCollision = true
-      } else {
-        // Can't steer, strong brake
-        avoidZ -= urgency * 0.3
-      }
-      break
-    }
-
-    // Check if other car is heading towards us (head-on or merging)
-    if (od < AI_AVOID_DIST * 2) {
-      // Own urgency for THIS branch (window = 2x AI_AVOID_DIST): the inner
-      // steering below used to reference the `urgency` const scoped inside
-      // the sibling "car in front" branch — a TDZ ReferenceError the moment
-      // this branch actually ran (two cars in-line 7-14 m apart with a third
-      // beside one of them), which escaped useFrame and froze that frame's
-      // traffic. It would also have been 0 out here anyway (window mismatch).
-      const urgency = Math.max(0, 1 - od / (AI_AVOID_DIST * 2))
-      const otherYaw = o.yaw || 0
-      const odx2 = x - o.x
-      const odz2 = z - o.z
-      const oLocalX = odx2 * Math.cos(-otherYaw) - odz2 * Math.sin(-otherYaw)
-      const oLocalZ = odx2 * Math.sin(-otherYaw) + odz2 * Math.cos(-otherYaw)
-
-      if (oLocalZ < 2 && Math.abs(oLocalX) < 3) {
-        // Other car is heading towards us
-        const relSpeed = Math.abs(speed + (o.speed || 0)) * 0.5
-        if (relSpeed > 1.5) {
-          // Determine which side has more room
-          const leftClear = !isDirectionBlocked(x, z, yaw, -1, others, index, AI_AVOID_DIST * 0.8)
-          const rightClear = !isDirectionBlocked(x, z, yaw, 1, others, index, AI_AVOID_DIST * 0.8)
-          
-          if (leftClear && !rightClear) {
-            avoidX -= urgency * 0.2
-          } else if (rightClear && !leftClear) {
-            avoidX += urgency * 0.2
-          } else if (!leftClear && !rightClear) {
-            // Both sides blocked, brake hard
-            avoidZ -= urgency * 0.4
-          }
-        }
-      }
-    }
-  }
-
-  return [avoidX, avoidZ, imminentCollision]
-}
-
-/**
- * Checks if a direction is blocked by other cars.
- */
-const isDirectionBlocked = (x, z, yaw, side, others, index, checkDist) => {
-  const testX = x + Math.sin(yaw + side * 0.4) * checkDist
-  const testZ = z + Math.cos(yaw + side * 0.4) * checkDist
-  
-  for (let j = 0; j < others.length; j += 1) {
-    if (j === index) continue
-    const o = others[j]
-    if (!o || !Number.isFinite(o.x)) continue
-    if (Math.hypot(testX - o.x, testZ - o.z) < 2.5) {
-      return true
-    }
-  }
-  return false
-}
+// Follow the right-hand lane rather than dodging into oncoming traffic.
+const LANE_OFFSET = 1.25
 
 const setKb = (rb, x, y, z) => {
   try {
@@ -715,11 +508,11 @@ const Ped = ({ index, x, z, dir }) => {
 const CAR_COLORS = ['#c0392b', '#2980b9', '#7f8c8d', '#f39c12', '#27ae60', '#8e44ad', '#1abc9c', '#e67e22']
 
 // AI traffic configuration - tuning constants (AI_CRUISE is defined above)
-const AI_ACCEL_TAU = 2.5
-const AI_AVOID_DIST = 7
+const AI_ACCEL_TAU = 2.2
+const AI_BRAKE = 6.5
 const AI_RECOVER_DIST = 6
 const MAX_STEER_ANGLE = 0.15
-const AI_LOOK_AHEAD_DIST = 10
+const AI_LOOK_AHEAD_DIST = 5
 // Lateral-accel cap for cornering (m/s^2): v <= sqrt(AI_A_LAT * radius),
 // radius derived from the heading change across the look-ahead span — cars
 // ease off into turns instead of taking every junction at flat cruise.
@@ -729,10 +522,9 @@ const AI_STUCK_SECS = 2.5
 const AI_REVERSE_SECS = 1.1
 
 // Road awareness: how far off road before we strongly correct
-const OFF_ROAD_PENALTY_DIST = 4
 const OFF_ROAD_SPEED_PENALTY = 0.4  // Speed multiplier when off road
 
-const AiCar = ({ route, seed, index = 0 }) => {
+const AiCar = ({ route, start, seed, index = 0 }) => {
   const bodyRef = useRef(null)
   const gRef = useRef(null)
   // State: progress along route as arc-length, position, yaw, speed.
@@ -740,23 +532,33 @@ const AiCar = ({ route, seed, index = 0 }) => {
   // re-plans it (tryReroute below), so all per-frame reads go through
   // s.current.route — the prop is only the initial circuit.
   const s = useRef({
-    progress: 0,
-    x: route[0][0],
-    z: route[0][1],
-    yaw: 0,
+    progress: start.progress,
+    x: start.x,
+    z: start.z,
+    yaw: start.yaw,
     speed: 0,
     route,
     lap: 0,
     totalLen: polylineLength(route),
-    wobble: Math.random() * 100,
     stuckT: 0,
     reverseT: 0,
+    currentSample: { x: 0, z: 0, yaw: 0, done: false },
+    targetSample: { x: 0, z: 0, yaw: 0, done: false },
   })
 
-  // Initialize AI live state
-  if (!crash.aiLive[index] || !Number.isFinite(crash.aiLive[index].x)) {
-    crash.setAiLive(index, s.current.x, s.current.z)
-  }
+  useEffect(() => {
+    const rb = bodyRef.current
+    crash.setAiLive(index, start.x, start.z)
+    const live = crash.aiLive[index]
+    live.yaw = start.yaw
+    live.speed = 0
+    return () => {
+      if (crash.aiBodies[index] === rb) {
+        crash.aiBodies[index] = null
+        crash.setAiLive(index, NaN, NaN)
+      }
+    }
+  }, [index, start])
 
   // Per-lap re-route: when the car closes a loop, A* a NEW circuit from
   // where it IS now — scored by unvisited roads (trafficRoutes registry) —
@@ -779,6 +581,14 @@ const AiCar = ({ route, seed, index = 0 }) => {
     // ±14 m windowed projection would never find the car from there.
     const near = findNearestOnRoute(next, x, z)
     s.current.progress = near ? near.t : 0
+    const probe = s.current.currentSample
+    sampleLane(next, s.current.progress, s.current.totalLen, LANE_OFFSET, probe)
+    // Avoid re-routing into a direction opposite to the current heading.
+    if (Math.abs(angleDelta(probe.yaw, s.current.yaw)) > Math.PI / 2) {
+      next = next.slice().reverse()
+      s.current.route = next
+      s.current.progress = wrapProgress(s.current.totalLen - s.current.progress, s.current.totalLen)
+    }
     try { AI_ROUTES[index] = next } catch { /* debug overlay only */ }
     return true
   }
@@ -823,7 +633,15 @@ const AiCar = ({ route, seed, index = 0 }) => {
     // is half-built, so this is a cheap future-proofing guard, not a live
     // branch today.)
     try {
-      if (isAiCarOccupied(index)) return
+      if (isAiCarOccupied(index)) {
+        const t = rb.translation()
+        const q = rb.rotation()
+        if (gRef.current) {
+          gRef.current.position.set(t.x, t.y - half[1], t.z)
+          gRef.current.quaternion.set(q.x, q.y, q.z, q.w)
+        }
+        return
+      }
     } catch { /* noop */ }
     // The fleet re-plans this car's loop every lap (tryReroute) — the
     // `route` prop is only the SPAWN circuit; everything below reads the
@@ -840,22 +658,17 @@ const AiCar = ({ route, seed, index = 0 }) => {
     s.current.z = currentZ
 
     // Sample the route at current progress to get current position and heading
-    const currentRouteOut = { x: 0, z: 0, yaw: 0, done: false }
-    sampleRoute(route, s.current.progress, currentRouteOut)
+    const currentRouteOut = s.current.currentSample
+    sampleLane(route, s.current.progress, s.current.totalLen, LANE_OFFSET, currentRouteOut)
 
     // If route is complete (shouldn't happen for closed loops, but safety)
     if (currentRouteOut.done) {
       s.current.progress = 0
-      sampleRoute(route, 0, currentRouteOut)
+      sampleLane(route, 0, s.current.totalLen, LANE_OFFSET, currentRouteOut)
     }
 
-    // Get look-ahead target for smoother steering
-    const lookAhead = getLookAheadTarget(
-      route, 
-      s.current.progress, 
-      AI_LOOK_AHEAD_DIST + s.current.speed * 0.3,
-      s.current.totalLen
-    )
+    const aheadDist = AI_LOOK_AHEAD_DIST + s.current.speed * 0.3
+    const lookAhead = sampleLane(route, s.current.progress + aheadDist, s.current.totalLen, LANE_OFFSET, s.current.targetSample)
 
     // Direction to look-ahead target
     let dx = lookAhead.x - currentX
@@ -914,65 +727,43 @@ const AiCar = ({ route, seed, index = 0 }) => {
     
     try {
       // Check if on road
-      const onRoad = isOnAsphalt(currentX, currentZ)
+      const onRoad = aiOnRoad(currentX, currentZ)
       if (!onRoad) {
         // Off road - penalize speed and steer back to the road NETWORK.
         offRoadPenalty = OFF_ROAD_SPEED_PENALTY
 
-        // Nearest road via the graph's spatial index (nearest junction to
-        // this car). The old code scanned only the FIRST 20 segments of
-        // window.__gtathensRoadCache — i.e. roads somewhere else on the map —
-        // so "recovery" steering pointed at arbitrary streets and off-road
-        // cars wandered further off. nearest() ring-searches nearby cells and
-        // falls back to a full scan, so this is both correct and cheap.
-        const nearRoad = aiPathfinder ? aiPathfinder.nearest(currentX, currentZ, 60) : null
-        if (nearRoad && nearRoad.dist > OFF_ROAD_PENALTY_DIST) {
-          const roadDir = Math.atan2(nearRoad.x - currentX, nearRoad.z - currentZ)
-          let roadYawDiff = roadDir - s.current.yaw
-          while (roadYawDiff > Math.PI) roadYawDiff -= Math.PI * 2
-          while (roadYawDiff < -Math.PI) roadYawDiff += Math.PI * 2
-
-          // Add strong road recovery steering
-          recoverAngle += roadYawDiff * 0.4 * Math.min(1, nearRoad.dist / 10)
-          isOffCourse = true
-        }
+        // Keep steering toward the assigned route, even on short graph stitches.
+        // Pulling toward an arbitrary nearest junction drags cars off their lane.
+        isOffCourse = true
       }
     } catch { /* ignore */ }
     
     // Apply off-road speed penalty before other adjustments
     wantSpeed *= offRoadPenalty
     
-    try {
-      const p = window.__gtathensPlayer
-      if (p) {
-        const pd = Math.hypot(p.x - currentX, p.z - currentZ)
-        if (pd < 5) wantSpeed = 0
-        else if (pd < 10) wantSpeed = carCruise * 0.2 * offRoadPenalty
-        else if (pd < 18) wantSpeed = carCruise * 0.5 * offRoadPenalty
-        else if (pd < 25) wantSpeed = carCruise * 0.8 * offRoadPenalty
-      }
-    } catch { /* ignore */ }
-
-    // Collision avoidance with other AI cars
+    // Follow slower leaders, yield to crossing traffic, and brake for parked
+    // cars / the player / pedestrians only when they are in our lane.
     const others = crash.aiLive
-    const [avoidX, avoidZ, imminentCollision] = computeAvoidSteer(
-      currentX, currentZ, s.current.yaw, s.current.speed, 
-      others, index, route
-    )
-
-    // Combine steering: route direction + avoidance + recovery
-    let desiredYawWithAvoid = desiredYaw
-    
-    // Add avoidance steering
-    if (Math.abs(avoidX) > 0.01) {
-      const steerAngle = Math.atan2(avoidX, 1) * 0.6
-      desiredYawWithAvoid += steerAngle
+    for (let k = 0; k < others.length; k++) {
+      const o = others[k]
+      if (k === index || !o) continue
+      const sameDir = Number.isFinite(o.yaw) && Math.abs(angleDelta(o.yaw, s.current.yaw)) < 0.65
+      wantSpeed = Math.min(wantSpeed,
+        obstacleSpeed(currentX, currentZ, s.current.yaw, s.current.speed, o.x, o.z, sameDir ? o.speed || 0 : 0),
+        crossingSpeed(currentX, currentZ, s.current.yaw, s.current.speed, index, o, k))
+    }
+    for (const o of crash.livePos) {
+      if (o) wantSpeed = Math.min(wantSpeed, obstacleSpeed(currentX, currentZ, s.current.yaw, s.current.speed, o.x, o.z))
+    }
+    const p = typeof window !== 'undefined' ? window.__gtathensPlayer : null
+    if (p) wantSpeed = Math.min(wantSpeed, obstacleSpeed(currentX, currentZ, s.current.yaw, s.current.speed, p.x, p.z, 0, 1.5, 3.8))
+    for (const ped of NPC_RECORDS) {
+      if (!ped.rb || ped.dead) continue
+      const t = ped.rb.translation()
+      wantSpeed = Math.min(wantSpeed, obstacleSpeed(currentX, currentZ, s.current.yaw, s.current.speed, t.x, t.z, 0, 1.5, 3.8))
     }
 
-    // Add recovery steering
-    if (Math.abs(recoverAngle) > 0.01) {
-      desiredYawWithAvoid += recoverAngle
-    }
+    const desiredYawWithAvoid = desiredYaw + recoverAngle
 
     // Smooth yaw transition with PID-like control
     let yawDiff = desiredYawWithAvoid - s.current.yaw
@@ -992,10 +783,6 @@ const AiCar = ({ route, seed, index = 0 }) => {
       maxTurn *= 1.3
     }
     
-    // Brake for imminent collision
-    if (imminentCollision) {
-      wantSpeed *= 0.6
-    }
 
     // --- STUCK / REVERSE RECOVERY ---
     // Blocked (player queue, bumper lock, wall) but the route says GO: after
@@ -1017,7 +804,8 @@ const AiCar = ({ route, seed, index = 0 }) => {
     // avoid steer only ever pushes FORWARD, so without this a nose-to-wall
     // state never resolves.
     const wantsToGo = wantSpeed > 1.5
-    const isCrawling = s.current.speed < 0.6
+    const actualVel = rb.linvel()
+    const isCrawling = Math.hypot(actualVel.x, actualVel.z) < 0.45
     if (s.current.reverseT > 0) {
       s.current.reverseT -= dt
     } else if (wantsToGo && isCrawling) {
@@ -1034,7 +822,7 @@ const AiCar = ({ route, seed, index = 0 }) => {
     // Speed control with smoother acceleration (reverse un-wedge: hold a
     // steady ~2.5 m/s backwards, keep forward logic out of the way).
     const speedError = reversing ? 2.5 - s.current.speed : wantSpeed - s.current.speed
-    s.current.speed += speedError * Math.min(1, dt * AI_ACCEL_TAU)
+    s.current.speed += Math.max(-AI_BRAKE * dt, Math.min(AI_ACCEL_TAU * dt, speedError))
     s.current.speed = Math.max(0, s.current.speed)
 
     // Calculate velocity from yaw and speed (reverse gear while un-wedging).
@@ -1045,7 +833,7 @@ const AiCar = ({ route, seed, index = 0 }) => {
     const targetVz = dirZ * s.current.speed * gear
 
     // Apply velocity
-    const v = rb.linvel ? rb.linvel() : { x: 0, y: 0, z: 0 }
+    const v = actualVel
     rb.setLinvel({ x: targetVx, y: v.y, z: targetVz }, true)
 
     // Apply rotation
@@ -1061,10 +849,12 @@ const AiCar = ({ route, seed, index = 0 }) => {
     // is moving AWAY from the route) — freeze progress so the look-ahead
     // target does not jump, then re-project once rolling forward again.
     if (!reversing) {
-      s.current.progress = projectOnRoute(route, currentX, currentZ, s.current.progress, s.current.totalLen)
+      const guess = s.current.progress
+      s.current.progress = projectTrafficProgress(route, currentX, currentZ, guess, s.current.totalLen, s.current.yaw, LANE_OFFSET)
+      // Do not mistake a backwards projection across the seam for a new lap.
+      if (s.current.progress < 0) s.current.progress = 0
     }
-    if (s.current.progress < 0) s.current.progress += s.current.totalLen
-    if (s.current.progress > s.current.totalLen) {
+    if (s.current.progress >= s.current.totalLen) {
       s.current.progress -= s.current.totalLen
       s.current.lap += 1
       tryReroute(currentX, currentZ)
@@ -1097,12 +887,13 @@ const AiCar = ({ route, seed, index = 0 }) => {
   })
 
   return (
-    <group ref={gRef} position={[route[0][0], 0, route[0][1]]}>
+    <>
       <RigidBody
         ref={bodyRef}
         type="dynamic"
         colliders={false}
-        position={[route[0][0], half[1], route[0][1]]}
+        position={[start.x, half[1], start.z]}
+        rotation={[0, start.yaw, 0]}
         collisionGroups={AI_CAR_GROUPS}
         mass={1800}
         canSleep={false}
@@ -1113,14 +904,14 @@ const AiCar = ({ route, seed, index = 0 }) => {
       >
         <CuboidCollider args={[half[0] + 0.05, half[1] + 0.05, half[2] + 0.05]} friction={0.7} restitution={0.20} />
       </RigidBody>
-      <group position={[0, 0, 0]}>
+      <group ref={gRef} position={[start.x, 0, start.z]} rotation={[0, start.yaw, 0]}>
         <Suspense fallback={null}>
           <CarModel id={carId} />
           {/* Same spinning wheels + brake lights as the player's car */}
           <CarWheels half={[half[0] + 0.05, half[1] + 0.05, half[2] + 0.05]} carId={carId} aiIndex={index} />
         </Suspense>
       </group>
-    </group>
+    </>
   )
 }
 
@@ -1227,9 +1018,15 @@ const Npcs = ({ spawn = [0, 0] }) => {
         if (cancelled) return
         const spots = buildPedSpawns(data, spawn, PED_COUNT)
         setPeds(spots.map((p, i) => ({ ...p, dir: hash01(i * 31 + 3) * Math.PI * 2 })))
+        aiOnRoad = makeRoadSurfaceTest(data)
         const rts = buildAiRoutes(data, spawn, AI_CAR_COUNT)
-        for (let i = 0; i < rts.length; i += 1) AI_CAR_STATE.push({ route: i })
-        setRoutes(rts)
+        const starts = planTrafficSpawns(rts, spawn, aiOnRoad, LANE_OFFSET)
+        AI_ROUTES.length = 0
+        for (let i = 0; i < starts.length; i += 1) {
+          AI_CAR_STATE.push({ route: i })
+          AI_ROUTES.push(starts[i].route)
+        }
+        setRoutes(starts)
       })
       .catch((err) => console.error('npcs: map load failed', err))
     return () => { cancelled = true }
@@ -1242,7 +1039,7 @@ const Npcs = ({ spawn = [0, 0] }) => {
         <Ped key={`${key}-${i}`} index={i} x={p.x} z={p.z} dir={p.dir} />
       ))}
       {routes.map((r, i) => (
-        <AiCar key={`${key}-car-${i}`} route={r} seed={i} index={i} />
+        <AiCar key={`${key}-car-${i}`} route={r.route} start={r} seed={i} index={i} />
       ))}
       {/* Debug visualization for AI routes (toggled by 'T' key or window.__gtathensShowAiRoutes) */}
       <AiTrafficDebug />
