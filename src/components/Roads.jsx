@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useEffect, useMemo } from 'react'
 import * as THREE from 'three'
 import { latToWorldZ, lonToWorldX } from '../lib/geo'
 import { ROAD_STYLE, roadWidthFor, isPaintedRoad } from '../lib/roadStyle'
@@ -86,11 +86,48 @@ export const publishRoadSegments = (roads) => {
 /** OSM node -> world metres. Shared by the surface builder and the publisher. */
 const toWorld = (n) => ({ x: lonToWorldX(n.lon), z: latToWorldZ(n.lat) })
 
+/** Subtle, seamless asphalt grain, generated once rather than downloaded. */
+const makeAsphaltTexture = () => {
+  const size = 128
+  const pixels = new Uint8Array(size * size * 4)
+  let seed = 0x8e59b013
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 4294967296
+  }
+  for (let i = 0; i < pixels.length; i += 4) {
+    const grain = 205 + Math.floor(random() * 45)
+    pixels[i] = grain
+    pixels[i + 1] = grain
+    pixels[i + 2] = grain
+    pixels[i + 3] = 255
+  }
+  const texture = new THREE.DataTexture(pixels, size, size, THREE.RGBAFormat)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.magFilter = THREE.LinearFilter
+  texture.minFilter = THREE.LinearMipmapLinearFilter
+  texture.generateMipmaps = true
+  texture.anisotropy = 4
+  texture.needsUpdate = true
+  return texture
+}
+
 /** Wrap a {positions, normals} soup in a BufferGeometry. */
-const toGeometry = (soup) => {
+const toGeometry = (soup, textureMeters = 0) => {
   const g = new THREE.BufferGeometry()
   g.setAttribute('position', new THREE.Float32BufferAttribute(soup.positions, 3))
   g.setAttribute('normal', new THREE.Float32BufferAttribute(soup.normals, 3))
+  // Project in world metres: each street segment and intersection uses the
+  // same continuous texture coordinates, with no stretched individual quads.
+  if (textureMeters > 0) {
+    const uv = new Float32Array(soup.positions.length / 3 * 2)
+    for (let i = 0, j = 0; i < soup.positions.length; i += 3, j += 2) {
+      uv[j] = soup.positions[i] / textureMeters
+      uv[j + 1] = soup.positions[i + 2] / textureMeters
+    }
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
+  }
   // A merged network is not a closed solid, so a real bounding volume would be
   // computed once and then re-tested per frame; the old ribbons skipped it too.
   g.computeBoundingSphere()
@@ -98,10 +135,12 @@ const toGeometry = (soup) => {
 }
 
 const Roads = ({ roads }) => {
+  const asphalt = useMemo(makeAsphaltTexture, [])
+  useEffect(() => () => asphalt.dispose(), [asphalt])
   const geos = useMemo(() => {
     const built = buildRoadSurface(roads, ROAD_STYLE, toWorld)
     return {
-      tarmac: toGeometry(built.tarmac),
+      tarmac: toGeometry(built.tarmac, 2),
       pavement: toGeometry(built.pavement),
       kerb: toGeometry(built.kerb),
       walk: toGeometry(built.walk),
@@ -120,7 +159,7 @@ const Roads = ({ roads }) => {
           Asphalt, not black: a near-black tarmac reads as a void under a
           building's shadow, which is most of a street canyon. */}
       <mesh geometry={geos.tarmac} position={[0, 0.03, 0]} receiveShadow>
-        <meshStandardMaterial color="#585c66" roughness={0.96} metalness={0} side={THREE.DoubleSide} />
+        <meshStandardMaterial color="#74777c" map={asphalt} roughness={0.96} metalness={0} side={THREE.DoubleSide} />
       </mesh>
       {/* Footways / plazas. Same light concrete as the sidewalk strip, one
           material so the whole pavement system reads as one surface. */}
