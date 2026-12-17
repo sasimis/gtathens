@@ -144,8 +144,8 @@ for (const road of roads) {
 let newArea = 0
 {
   const p = out.tarmac.positions
-  // pushQuad emits 6 vertices per quad: a0, a1, b1, a0, b1, b0. The FOUR
-  // unique corners are therefore at offsets 0, 3, 6 and 15 — offset 9 repeats
+  // pushQuad emits 6 vertices per quad, with winding matched to +Y. The FOUR
+  // unique corners remain at offsets 0, 3, 6 and 15 — offset 9 repeats
   // a0 (it opens the second triangle), so indexing the shoelace quad as
   // 0/3/6/9 silently measures a triangle and reports exactly half the area.
   for (let i = 0; i < p.length; i += 18) {
@@ -223,6 +223,20 @@ for (const road of roads) {
 }
 check('T8 footways get a pavement quad and no kerb/sidewalk/markings', footwayOk,
   `${footwaysChecked} footway ways`)
+
+// ---- T11: horizontal faces must be front-facing when viewed from above -----
+let upsideDown = 0
+for (const layer of Object.values(out)) {
+  const { positions: p, normals: n } = layer
+  for (let i = 0; i < p.length; i += 9) {
+    if (n[i + 1] !== 1) continue
+    const crossY = (p[i + 5] - p[i + 2]) * (p[i + 6] - p[i])
+      - (p[i + 3] - p[i]) * (p[i + 8] - p[i + 2])
+    if (crossY <= 0) upsideDown += 1
+  }
+}
+check('T11 horizontal faces agree with +Y shading normals', upsideDown === 0,
+  `${upsideDown} reversed or degenerate triangles`)
 
 // ---- T7: budget + markings table -------------------------------------------
 const total = tri(out.tarmac) + tri(out.pavement) + tri(out.kerb) + tri(out.walk) + tri(out.paint)
