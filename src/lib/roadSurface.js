@@ -80,10 +80,21 @@ const pushQuad = (out, ax, az, bx, bz, nx, nz, o0, o1, y) => {
   const b0z = bz - nz * o0
   const b1x = bx - nx * o1
   const b1z = bz - nz * o1
-  p.push(
-    a0x, y, a0z, a1x, y, a1z, b1x, y, b1z,
-    a0x, y, a0z, b1x, y, b1z, b0x, y, b0z,
-  )
+  // Match the explicit +Y normal to the winding. With DoubleSide, Three.js
+  // flips the shading normal on back faces; a downward-wound road with an
+  // upward vertex normal therefore gets lit as if it faced the ground.
+  // Some edge strips pass their offsets in reverse order, so handle both.
+  if (o1 >= o0) {
+    p.push(
+      a0x, y, a0z, b0x, y, b0z, b1x, y, b1z,
+      a0x, y, a0z, b1x, y, b1z, a1x, y, a1z,
+    )
+  } else {
+    p.push(
+      a0x, y, a0z, a1x, y, a1z, b1x, y, b1z,
+      a0x, y, a0z, b1x, y, b1z, b0x, y, b0z,
+    )
+  }
   for (let k = 0; k < 6; k += 1) n.push(0, 1, 0)
 }
 
